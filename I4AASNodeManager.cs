@@ -10,13 +10,23 @@ namespace AdminShell
     using System.Collections.Generic;
     using System.IO;
 
-    public class I4AASNodeManager : CustomNodeManager2
+    public class I4AASNodeManagerFactory : IAsyncNodeManagerFactory
     {
-        private long _lastUsedId = 0;
+        public ArrayOf<string> NamespacesUris => new string[] { I4AASNodeManager.GetNamespaceURI(), I4AASNodeManager.c_dppNamespaceURI };
 
-        private string _namespaceURI = "http://opcfoundation.org/UA/AAS2Nodeset/";
+        public ValueTask<IAsyncNodeManager> CreateAsync(IServerInternal server, ApplicationConfiguration configuration, CancellationToken cancellationToken = default)
+        {
+            return new ValueTask<IAsyncNodeManager>(new I4AASNodeManager(server, configuration));
+        }
+    }
 
-        private const string c_dppNamespaceURI = "http://opcfoundation.org/UA/DigitalProductPassport/";
+    public class I4AASNodeManager : AsyncCustomNodeManager
+    {
+        private uint _lastUsedId = 0;
+
+        private readonly string _namespaceURI = GetNamespaceURI();
+
+        internal const string c_dppNamespaceURI = "http://opcfoundation.org/UA/DigitalProductPassport/";
 
         private const string c_dppNodesetFilename = "Opc.Ua.DigitalProductPassport.NodeSet2.xml";
 
@@ -32,36 +42,34 @@ namespace AdminShell
         public BaseObjectState? _rootSubmodels = null;
 
         public I4AASNodeManager(IServerInternal server, ApplicationConfiguration configuration)
-        : base(server, configuration)
+        : base(server, configuration, GetNamespaceURI(), c_dppNamespaceURI)
         {
             SystemContext.NodeIdFactory = this;
+        }
 
-            List<string> namespaceUris = new();
-
+        internal static string GetNamespaceURI()
+        {
             if (!string.IsNullOrEmpty(Program.g_AASEnv?.AssetAdministrationShells[0].IdShort))
             {
                 if (Program.g_AASEnv.AssetAdministrationShells[0].IdShort == "defaultAdminShell")
                 {
-                    _namespaceURI = "http://catena-x.org/UA/" + Program.g_AASEnv?.AssetAdministrationShells[0].Id.Replace("/", "_").Replace(":", "_").Replace("urn:", "").Replace(".", "_").Replace("#", "_") + "/";
+                    return "http://catena-x.org/UA/" + Program.g_AASEnv?.AssetAdministrationShells[0].Id.Replace("/", "_").Replace(":", "_").Replace("urn:", "").Replace(".", "_").Replace("#", "_") + "/";
                 }
                 else
                 {
-                    _namespaceURI = "http://industrialdigitaltwin.org/UA/" + Program.g_AASEnv?.AssetAdministrationShells[0].IdShort?.Replace("/", "_").Replace(":", "_") + "/";
+                    return "http://industrialdigitaltwin.org/UA/" + Program.g_AASEnv?.AssetAdministrationShells[0].IdShort?.Replace("/", "_").Replace(":", "_") + "/";
                 }
             }
             else if (!string.IsNullOrEmpty(Program.g_AASEnv?.AssetAdministrationShells[0].Id))
             {
-                _namespaceURI = "http://industrialdigitaltwin.org/UA/" + Program.g_AASEnv?.AssetAdministrationShells[0].Id.Replace("/", "_").Replace(":", "_") + "/";
+                return "http://industrialdigitaltwin.org/UA/" + Program.g_AASEnv?.AssetAdministrationShells[0].Id.Replace("/", "_").Replace(":", "_") + "/";
             }
             else if (!string.IsNullOrEmpty(Program.g_AASEnv?.AssetAdministrationShells[0].Identification?.Id))
             {
-                _namespaceURI = "http://industrialdigitaltwin.org/UA/" + Program.g_AASEnv?.AssetAdministrationShells[0].Identification.Id.Replace("/", "_").Replace(":", "_") + "/";
+                return "http://industrialdigitaltwin.org/UA/" + Program.g_AASEnv?.AssetAdministrationShells[0].Identification.Id.Replace("/", "_").Replace(":", "_") + "/";
             }
 
-            namespaceUris.Add(_namespaceURI);
-            namespaceUris.Add(c_dppNamespaceURI);
-
-            NamespaceUris = namespaceUris;
+            return "http://opcfoundation.org/UA/AAS2Nodeset/";
         }
 
         public override NodeId New(ISystemContext context, NodeState node)
@@ -74,7 +82,7 @@ namespace AdminShell
 
         private NodeId DppNodeId(uint id) => new NodeId(id, DppNamespaceIndex);
 
-        private void LoadDppNodeset()
+        private async ValueTask LoadDppNodesetAsync(CancellationToken cancellationToken)
         {
             string nodesetPath = Path.Combine(AppContext.BaseDirectory, c_dppNodesetFilename);
             if (!System.IO.File.Exists(nodesetPath))
@@ -84,14 +92,14 @@ namespace AdminShell
 
             using (FileStream stream = new(nodesetPath, FileMode.Open, FileAccess.Read))
             {
-                UANodeSet nodeSet = UANodeSet.Read(stream);
+                UANodeSet nodeSet = UANodeSet.Read(stream) ?? throw new InvalidDataException($"Could not read nodeset {nodesetPath}");
 
                 NodeStateCollection predefinedNodes = new();
                 nodeSet.Import(SystemContext, predefinedNodes);
 
                 foreach (NodeState node in predefinedNodes)
                 {
-                    AddPredefinedNode(SystemContext, node);
+                    await AddPredefinedNodeAsync(SystemContext, node, PredefinedNodeRegistration.TopLevel, cancellationToken).ConfigureAwait(false);
                 }
             }
         }
@@ -121,7 +129,7 @@ namespace AdminShell
                     }
 
                     // now remove duplicates
-                    List<UANode> nodes = nodeSet.Items.ToList();
+                    List<UANode> nodes = (nodeSet.Items ?? []).ToList();
                     for (int i = 0; i < nodes.Count; i++)
                     {
                         // remove all duplicate nodes from the List, based on node ID
@@ -167,9 +175,17 @@ namespace AdminShell
                 {
                     if (node is BaseVariableState variable)
                     {
-                        string value = variable.Value is Array array
+                        // legacy boxing returns .NET arrays instead of the OPC UA wrapper types
+                        object? rawValue = variable.Value.AsBoxedObject(Variant.BoxingBehavior.Legacy);
+                        if (rawValue is DateTimeUtc dateTime)
+                        {
+                            // the OPC UA minimum (year 1601) represents an unset DateTime
+                            rawValue = dateTime == DateTimeUtc.MinValue ? DateTime.MinValue : dateTime.ToDateTime();
+                        }
+
+                        string value = rawValue is Array array
                             ? string.Join(", ", array.Cast<object>().Select(v => v?.ToString()))
-                            : variable.Value?.ToString() ?? string.Empty;
+                            : rawValue?.ToString() ?? string.Empty;
 
                         values.Add(variable.NodeId.ToString().Replace("ns=2", "ns=1"), value);
                     }
@@ -179,71 +195,74 @@ namespace AdminShell
             }
         }
 
-        public override void CreateAddressSpace(IDictionary<NodeId, IList<IReference>> externalReferences)
+        public override async ValueTask CreateAddressSpaceAsync(IDictionary<NodeId, IList<IReference>> externalReferences, CancellationToken cancellationToken = default)
         {
-            lock (Lock)
+            IList<IReference>? objectsFolderReferences = null;
+            if (!externalReferences.TryGetValue(ObjectIds.ObjectsFolder, out objectsFolderReferences))
             {
-                IList<IReference>? objectsFolderReferences = null;
-                if (!externalReferences.TryGetValue(ObjectIds.ObjectsFolder, out objectsFolderReferences))
-                {
-                    externalReferences[ObjectIds.ObjectsFolder] = objectsFolderReferences = new List<IReference>();
-                }
-
-                LoadDppNodeset();
-
-                _rootSubmodels = CreateObject(null, "DigitalProductPassport", DppNodeId(c_digitalProductPassportType));
-                _rootSubmodels.AddReference(ReferenceTypeIds.Organizes, true, ObjectIds.ObjectsFolder);
-                objectsFolderReferences.Add(new NodeStateReference(ReferenceTypeIds.Organizes, false, _rootSubmodels.NodeId));
-
-                if (Program.g_AASEnv != null)
-                {
-                    CreateObjects(Program.g_AASEnv);
-
-                    if (!Path.Exists(Path.Combine(Directory.GetCurrentDirectory(), "NodeSets")))
-                    {
-                        Directory.CreateDirectory(Path.Combine(Directory.GetCurrentDirectory(), "NodeSets"));
-                    }
-
-                    string c_exportFilename;
-                    if (Program.g_AASEnv.AssetAdministrationShells[0].IdShort is string rawIdShort)
-                    {
-                        string aasIdShort = rawIdShort.Replace("/", "_").Replace(":", "_");
-                        if (string.IsNullOrEmpty(aasIdShort) || aasIdShort == "defaultAdminShell")
-                        {
-                            aasIdShort = Program.g_AASEnv.AssetAdministrationShells[0].Id.Replace("/", "_").Replace(":", "_");
-                        }
-
-                        c_exportFilename = Path.Combine(Directory.GetCurrentDirectory(), "NodeSets", aasIdShort + ".NodeSet2.xml");
-
-                        try
-                        {
-                            NodeStateCollection nodesToExport = new();
-                            foreach (NodeState node in PredefinedNodes.Values)
-                            {
-                                // only export nodes belonging to our AAS submodel-template namespace
-                                if (node.NodeId.NamespaceIndex == (ushort)Server.NamespaceUris.GetIndex(_namespaceURI))
-                                {
-                                    nodesToExport.Add(node);
-                                }
-                            }
-
-                            // export nodeset XML
-                            Console.WriteLine($"Writing {nodesToExport.Count} nodes to file {c_exportFilename}!");
-                            SaveNodestateCollectionAsNodeSet2(c_exportFilename, nodesToExport);
-                            SaveValues(c_exportFilename, nodesToExport);
-
-                            Console.WriteLine();
-                        }
-                        catch (Exception ex)
-                        {
-                            Console.WriteLine(ex.Message + " when exporting to {0}", c_exportFilename);
-                        }
-                    }
-                }
-
-                AddReverseReferences(externalReferences);
-                base.CreateAddressSpace(externalReferences);
+                externalReferences[ObjectIds.ObjectsFolder] = objectsFolderReferences = new List<IReference>();
             }
+
+            await LoadDppNodesetAsync(cancellationToken).ConfigureAwait(false);
+
+            _rootSubmodels = CreateObject(null, "DigitalProductPassport", DppNodeId(c_digitalProductPassportType));
+            _rootSubmodels.AddReference(ReferenceTypeIds.Organizes, true, ObjectIds.ObjectsFolder);
+            objectsFolderReferences.Add(new NodeStateReference(ReferenceTypeIds.Organizes, false, _rootSubmodels.NodeId));
+
+            if (Program.g_AASEnv != null)
+            {
+                CreateObjects(Program.g_AASEnv);
+            }
+
+            // registers the root node including all of its children
+            await AddPredefinedNodeAsync(SystemContext, _rootSubmodels, PredefinedNodeRegistration.TopLevel, cancellationToken).ConfigureAwait(false);
+
+            if (Program.g_AASEnv != null)
+            {
+                if (!Path.Exists(Path.Combine(Directory.GetCurrentDirectory(), "NodeSets")))
+                {
+                    Directory.CreateDirectory(Path.Combine(Directory.GetCurrentDirectory(), "NodeSets"));
+                }
+
+                string c_exportFilename;
+                if (Program.g_AASEnv.AssetAdministrationShells[0].IdShort is string rawIdShort)
+                {
+                    string aasIdShort = rawIdShort.Replace("/", "_").Replace(":", "_");
+                    if (string.IsNullOrEmpty(aasIdShort) || aasIdShort == "defaultAdminShell")
+                    {
+                        aasIdShort = Program.g_AASEnv.AssetAdministrationShells[0].Id.Replace("/", "_").Replace(":", "_");
+                    }
+
+                    c_exportFilename = Path.Combine(Directory.GetCurrentDirectory(), "NodeSets", aasIdShort + ".NodeSet2.xml");
+
+                    try
+                    {
+                        NodeStateCollection nodesToExport = new();
+                        foreach (NodeState node in PredefinedNodes.Values)
+                        {
+                            // only export nodes belonging to our AAS submodel-template namespace
+                            if (node.NodeId.NamespaceIndex == (ushort)Server.NamespaceUris.GetIndex(_namespaceURI))
+                            {
+                                nodesToExport.Add(node);
+                            }
+                        }
+
+                        // export nodeset XML
+                        Console.WriteLine($"Writing {nodesToExport.Count} nodes to file {c_exportFilename}!");
+                        SaveNodestateCollectionAsNodeSet2(c_exportFilename, nodesToExport);
+                        SaveValues(c_exportFilename, nodesToExport);
+
+                        Console.WriteLine();
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine(ex.Message + " when exporting to {0}", c_exportFilename);
+                    }
+                }
+            }
+
+            await AddReverseReferencesAsync(externalReferences, cancellationToken).ConfigureAwait(false);
+            await base.CreateAddressSpaceAsync(externalReferences, cancellationToken).ConfigureAwait(false);
         }
 
         public void CreateObjects(AssetAdministrationShellEnvironment env)
@@ -255,7 +274,7 @@ namespace AdminShell
             CreateProperty(_rootSubmodels, "Granularity", DppNodeId(c_granularityEnumeration), 0);
             CreateProperty(_rootSubmodels, "DppSchemaVersion", DataTypeIds.String, string.Empty);
             CreateProperty(_rootSubmodels, "DppStatus", DataTypeIds.String, string.Empty);
-            CreateProperty(_rootSubmodels, "LastUpdated", DataTypeIds.DateTime, DateTime.MinValue);
+            CreateProperty(_rootSubmodels, "LastUpdated", DataTypeIds.DateTime, new DateTimeUtc(DateTime.MinValue));
             CreateProperty(_rootSubmodels, "EconomicOperatorId", DataTypeIds.String, string.Empty);
             CreateProperty(_rootSubmodels, "FacilityId", DataTypeIds.String, string.Empty);
 
@@ -347,7 +366,7 @@ namespace AdminShell
                 {
                     BaseObjectState element = CreateDataElementObject(parent, sme.IdShort, c_multiLanguageDataElementType, sme.SemanticId);
 
-                    Opc.Ua.LocalizedText[] texts = (multiLanguageProperty.Value ?? new()).Select(entry => new Opc.Ua.LocalizedText(entry.Language, entry.Text)).ToArray();
+                    ArrayOf<Opc.Ua.LocalizedText> texts = (multiLanguageProperty.Value ?? new()).Select(entry => new Opc.Ua.LocalizedText(entry.Language, entry.Text)).ToArray();
                     CreateProperty(element, "Value", DataTypeIds.LocalizedText, texts, ValueRanks.OneDimension);
                 }
                 else if (sme is File file)
@@ -400,8 +419,6 @@ namespace AdminShell
 
             obj.NodeId = New(SystemContext, obj);
 
-            AddPredefinedNode(SystemContext, obj);
-
             if (parent != null)
             {
                 parent.AddChild(obj);
@@ -410,7 +427,7 @@ namespace AdminShell
             return obj;
         }
 
-        public PropertyState CreateProperty(NodeState? parent, string browseDisplayName, NodeId dataType, object value, int valueRank = ValueRanks.Scalar)
+        public PropertyState CreateProperty(NodeState? parent, string browseDisplayName, NodeId dataType, Variant value, int valueRank = ValueRanks.Scalar)
         {
             PropertyState property = new(parent)
             {
@@ -430,12 +447,10 @@ namespace AdminShell
 
             if (valueRank == ValueRanks.OneDimension)
             {
-                property.ArrayDimensions = new ReadOnlyList<uint>(new List<uint> { 0 });
+                property.ArrayDimensions = new uint[] { 0 };
             }
 
             property.NodeId = New(SystemContext, property);
-
-            AddPredefinedNode(SystemContext, property);
 
             if (parent != null)
             {

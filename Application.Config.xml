@@ -24,7 +24,7 @@
     <ApplicationCertificate>
       <StoreType>Directory</StoreType>
       <StorePath>./pki/own</StorePath>
-      <SubjectName>AAS2Nodeset</SubjectName>
+      <SubjectName>CN=AAS2Nodeset</SubjectName>
     </ApplicationCertificate>
 
     <TrustedIssuerCertificates>

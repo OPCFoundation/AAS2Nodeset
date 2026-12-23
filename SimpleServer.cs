@@ -3,18 +3,13 @@ namespace AdminShell
 {
     using Opc.Ua;
     using Opc.Ua.Server;
-    using System.Collections.Generic;
 
     public class SimpleServer : StandardServer
     {
-        protected override MasterNodeManager CreateMasterNodeManager(IServerInternal server, ApplicationConfiguration configuration)
+        public SimpleServer(ITelemetryContext telemetry)
+        : base(telemetry)
         {
-            List<INodeManager> nodeManagers = new()
-            {
-                new I4AASNodeManager(server, configuration)
-            };
-
-            return new MasterNodeManager(server, configuration, null, nodeManagers.ToArray());
+            AddNodeManager(new I4AASNodeManagerFactory());
         }
 
         protected override ServerProperties LoadServerProperties()

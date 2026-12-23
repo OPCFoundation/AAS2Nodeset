@@ -12,7 +12,9 @@ namespace AAS2Nodeset
     {
         public static AssetAdministrationShellEnvironment? g_AASEnv;
 
-        static void Main(string[] args)
+        private static readonly ITelemetryContext g_telemetry = DefaultTelemetry.Create(_ => { });
+
+        static async Task Main(string[] args)
         {
             // read XML AAS models
             Dictionary<string, string> xmlModels = RetrieveModelsFromDirectory("*.xml");
@@ -62,7 +64,7 @@ namespace AAS2Nodeset
 
                     reader.Close();
 
-                    ExportNodeset();
+                    await ExportNodesetAsync().ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -86,7 +88,7 @@ namespace AAS2Nodeset
                     JsonSerializerSettings settings = new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.Auto };
                     g_AASEnv = JsonConvert.DeserializeObject<AssetAdministrationShellEnvironment>(jsonModel.Value, settings);
 
-                    ExportNodeset();
+                    await ExportNodesetAsync().ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -99,23 +101,21 @@ namespace AAS2Nodeset
             Console.WriteLine("Done.");
         }
 
-        private static void ExportNodeset()
+        private static async Task ExportNodesetAsync()
         {
             if ((g_AASEnv != null) && (g_AASEnv.Submodels.Count > 0))
             {
                 // convert to NodeSet2 by starting an OPC UA server, converting the AAS Environment according to I4AAS spec and exporting the server's address space
-                ApplicationInstance app = new();
-                ApplicationConfiguration config = app.LoadApplicationConfiguration(Path.Combine(Directory.GetCurrentDirectory(), "Application.Config.xml"), false).GetAwaiter().GetResult();
+                await using ApplicationInstance app = new(g_telemetry);
+                ApplicationConfiguration config = await app.LoadApplicationConfigurationAsync(Path.Combine(Directory.GetCurrentDirectory(), "Application.Config.xml"), false).ConfigureAwait(false);
 
-                app.CheckApplicationInstanceCertificates(false, 0);
+                await app.CheckApplicationInstanceCertificatesAsync(false, 0).ConfigureAwait(false);
 
-                // create OPC UA cert validator
-                app.ApplicationConfiguration.CertificateValidator = new CertificateValidator();
-                app.ApplicationConfiguration.CertificateValidator.CertificateValidation += new CertificateValidationEventHandler(CertificateValidationCallback);
-                app.ApplicationConfiguration.CertificateValidator.Update(app.ApplicationConfiguration).GetAwaiter().GetResult();
+                // always trust the OPC UA certificate
+                config.CertificateManager.AcceptError = (certificate, error) => error.StatusCode == StatusCodes.BadCertificateUntrusted;
 
-                app.Start(new SimpleServer());
-                app.Stop();
+                await app.StartAsync(new SimpleServer(g_telemetry)).ConfigureAwait(false);
+                await app.StopAsync().ConfigureAwait(false);
             }
         }
 
@@ -172,15 +172,6 @@ namespace AAS2Nodeset
             }
 
             return nsURI;
-        }
-
-        private static void CertificateValidationCallback(CertificateValidator sender, CertificateValidationEventArgs e)
-        {
-            // always trust the OPC UA certificate
-            if (e.Error.StatusCode == StatusCodes.BadCertificateUntrusted)
-            {
-                e.Accept = true;
-            }
         }
     }
 }
